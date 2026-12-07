@@ -1,0 +1,11 @@
+services:
+  wb-stock-sync:
+    build: .
+    container_name: wb-stock-sync
+    env_file: .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data
+      - ./logs:/logs
+    restart: unless-stopped

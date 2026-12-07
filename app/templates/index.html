@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>WB Stock Sync — статус</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         max-width: 1100px; margin: 2em auto; padding: 0 1em; color: #222; }
+  h1 { border-bottom: 2px solid #eee; padding-bottom: .3em; }
+  h2 { margin-top: 1.6em; }
+  .ok   { color: #080; font-weight: 600; }
+  .err  { color: #b00; font-weight: 600; }
+  .warn { color: #b80; font-weight: 600; }
+  table { border-collapse: collapse; width: 100%; margin: 1em 0; }
+  th, td { border: 1px solid #ddd; padding: 6px 10px; text-align: left;
+           font-size: 14px; vertical-align: top; }
+  th { background: #f5f5f5; }
+  pre { background: #f5f5f5; padding: 8px; overflow: auto;
+        max-height: 220px; margin: 0; font-size: 12px; white-space: pre-wrap; }
+  .muted { color: #888; font-size: 13px; }
+  .card { background: #fafafa; border: 1px solid #eee; padding: 1em;
+          border-radius: 6px; margin: .8em 0; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 10px;
+          font-size: 12px; font-weight: 600; }
+  .pill-ok   { background: #e6f6e6; color: #080; }
+  .pill-warn { background: #fff4d6; color: #a60; }
+  .pill-err  { background: #fde6e6; color: #b00; }
+  .pill-run  { background: #e6f0ff; color: #048; }
+  #updated { color: #888; font-size: 13px; margin-bottom: .5em; }
+</style>
+</head>
+<body>
+<h1>WB Stock Sync</h1>
+<div id="updated">—</div>
+
+<div id="last-block">
+{% if last %}
+<div class="card">
+  <div><b>Последний проход:</b> #{{ last.id }}
+    {% if last.finished_at %} &nbsp;{{ last.finished_at }}
+    {% else %} <span class="warn">в работе…</span>{% endif %}
+    &nbsp;|&nbsp; <b>режим:</b> {{ last.mode }}
+    &nbsp;|&nbsp; <b>статус:</b>
+    {% if last.status == 'ok' %}<span class="ok">ok</span>
+    {% elif last.status == 'partial' %}<span class="warn">partial</span>
+    {% else %}<span class="err">{{ last.status }}</span>{% endif %}
+  </div>
+  <div style="margin-top:6px">
+    <b>Всего SKU:</b> {{ last.total_skus }}
+    &nbsp;|&nbsp; <b class="ok">обновлено:</b> {{ last.updated_ok or 0 }}
+    &nbsp;|&nbsp; <b class="err">ошибок:</b> {{ last.failed or 0 }}
+  </div>
+</div>
+{% else %}
+<p class="muted">Ещё не было проходов.</p>
+{% endif %}
+</div>
+
+<div id="errors-block">
+{% if errors %}
+<h2>Ошибки последнего прохода ({{ errors|length }})</h2>
+<table>
+<tr><th>chrtId</th><th>Ошибка</th><th>Ответ WB (фрагмент)</th></tr>
+{% for e in errors %}
+<tr>
+  <td>{{ e.sku }}</td>
+  <td class="err">{{ e.error }}</td>
+  <td><pre>{{ (e.raw_response or '')[:600] }}</pre></td>
+</tr>
+{% endfor %}
+</table>
+{% endif %}
+</div>
+
+<h2>История проходов (20)</h2>
+<div id="recent-block">
+{% if recent %}
+<table>
+<tr><th>#</th><th>Начало (UTC)</th><th>Конец</th><th>Режим</th>
+    <th>Всего</th><th>ОК</th><th>Ошибок</th><th>Статус</th></tr>
+{% for r in recent %}
+<tr>
+  <td>{{ r.id }}</td>
+  <td>{{ r.started_at }}</td>
+  <td>{{ r.finished_at or '…' }}</td>
+  <td>{{ r.mode }}</td>
+  <td>{{ r.total_skus }}</td>
+  <td class="ok">{{ r.updated_ok or 0 }}</td>
+  <td class="err">{{ r.failed or 0 }}</td>
+  <td>{{ r.status }}</td>
+</tr>
+{% endfor %}
+</table>
+{% else %}
+<p class="muted">История пуста.</p>
+{% endif %}
+</div>
+
+<p class="muted">
+  Интервал: {{ settings.sync_interval_seconds }}s ·
+  batch_size: {{ settings.batch_size }} ·
+  WB: {{ settings.wb_marketplace_url }} ·
+  warehouse: {{ settings.wb_warehouse_id }} ·
+  файл: {{ settings.stocks_file_path }}
+</p>
+
+<script>
+const REFRESH_MS = 5000;
+const esc = s => (s ?? '').toString()
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+function statusPill(s) {
+    if (s === 'ok') return '<span class="pill pill-ok">ok</span>';
+    if (s === 'partial') return '<span class="pill pill-warn">partial</span>';
+    if (s === 'running') return '<span class="pill pill-run">running</span>';
+    return '<span class="pill pill-err">' + esc(s) + '</span>';
+}
+
+function renderLast(last) {
+    const el = document.getElementById('last-block');
+    if (!last) { el.innerHTML = '<p class="muted">Ещё не было проходов.</p>'; return; }
+    el.innerHTML =
+      '<div class="card">' +
+        '<div><b>Последний проход:</b> #' + last.id +
+          (last.finished_at
+            ? ' &nbsp;' + esc(last.finished_at)
+            : ' <span class="warn">в работе…</span>') +
+          ' &nbsp;|&nbsp; <b>режим:</b> ' + esc(last.mode) +
+          ' &nbsp;|&nbsp; <b>статус:</b> ' + statusPill(last.status) +
+        '</div>' +
+        '<div style="margin-top:6px">' +
+          '<b>Всего SKU:</b> ' + (last.total_skus ?? 0) +
+          ' &nbsp;|&nbsp; <b class="ok">обновлено:</b> ' + (last.updated_ok ?? 0) +
+          ' &nbsp;|&nbsp; <b class="err">ошибок:</b> ' + (last.failed ?? 0) +
+        '</div>' +
+      '</div>';
+}
+
+function renderErrors(errors) {
+    const el = document.getElementById('errors-block');
+    if (!errors || !errors.length) { el.innerHTML = ''; return; }
+    let html = '<h2>Ошибки последнего прохода (' + errors.length + ')</h2>' +
+               '<table><tr><th>chrtId</th><th>Ошибка</th>' +
+               '<th>Ответ WB (фрагмент)</th></tr>';
+    for (const e of errors) {
+        html += '<tr><td>' + esc(e.sku) + '</td>' +
+                '<td class="err">' + esc(e.error) + '</td>' +
+                '<td><pre>' + esc((e.raw_response || '').slice(0, 600)) + '</pre></td></tr>';
+    }
+    html += '</table>';
+    el.innerHTML = html;
+}
+
+function renderRecent(recent) {
+    const el = document.getElementById('recent-block');
+    if (!recent || !recent.length) {
+        el.innerHTML = '<p class="muted">История пуста.</p>';
+        return;
+    }
+    let html = '<table><tr><th>#</th><th>Начало (UTC)</th><th>Конец</th>' +
+               '<th>Режим</th><th>Всего</th><th>ОК</th><th>Ошибок</th>' +
+               '<th>Статус</th></tr>';
+    for (const r of recent) {
+        html += '<tr>' +
+          '<td>' + r.id + '</td>' +
+          '<td>' + esc(r.started_at) + '</td>' +
+          '<td>' + esc(r.finished_at || '…') + '</td>' +
+          '<td>' + esc(r.mode) + '</td>' +
+          '<td>' + (r.total_skus ?? 0) + '</td>' +
+          '<td class="ok">' + (r.updated_ok ?? 0) + '</td>' +
+          '<td class="err">' + (r.failed ?? 0) + '</td>' +
+          '<td>' + esc(r.status) + '</td>' +
+        '</tr>';
+    }
+    html += '</table>';
+    el.innerHTML = html;
+}
+
+async function tick() {
+    try {
+        const r = await fetch('/api/status', { cache: 'no-store' });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const data = await r.json();
+        renderLast(data.last);
+        renderErrors(data.errors);
+        renderRecent(data.recent);
+        document.getElementById('updated').textContent =
+            'обновлено: ' + new Date().toLocaleTimeString();
+    } catch (e) {
+        document.getElementById('updated').textContent =
+            'ошибка автообновления: ' + e.message;
+    }
+}
+
+tick();
+setInterval(tick, REFRESH_MS);
+</script>
+</body>
+</html>
