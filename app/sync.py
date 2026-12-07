@@ -84,20 +84,25 @@ class Syncer:
                 run_id = self.state.start_run(0, "zero_empty")
                 self.state.finish_run(run_id, 0, 0, "ok")
                 return
-            stocks: List[Tuple[str, int]] = [(sku, 0) for sku, _ in known]
+            # known: [(barcode, amount), ...] — обнуляем на основном складе
+            stocks = [("__default__", bc, 0) for bc, _ in known]
             mode = "zero_out"
             logger.warning("Нет CSV — обнуляем %d известных SKU", len(stocks))
-
         elif status == "invalid":
-            logger.error("CSV невалиден — пропускаем проход (обнулять нельзя!)")
+            logger.error("CSV невалиден — пропуск (обнулять нельзя!)")
             run_id = self.state.start_run(0, "invalid_csv")
             self.state.finish_run(run_id, 0, 0, "error")
             return
-
-        else:  # status == "ok"
+        else:
             stocks = rows
             mode = "normal"
-            self.state.save_known_skus(stocks)
+            seen: set[str] = set()
+            unique_stocks: list[tuple[str, int]] = []
+            for _, bc, amt in stocks:
+                if bc not in seen:
+                    seen.add(bc)
+                    unique_stocks.append((bc, amt))
+            self.state.save_known_skus(unique_stocks)
 
         client = WBClient(
             base_url=settings.wb_marketplace_url,
@@ -110,48 +115,70 @@ class Syncer:
             chrt_page_limit=settings.chrt_map_page_limit,
         )
 
-        # 1) убеждаемся, что карта chrtId актуальна
         await self._ensure_chrt_map(client)
 
-        # 2) конвертируем баркоды в chrtId
-        converted: List[Tuple[int, int]] = []
-        missing: List[str] = []
-        for barcode, amount in stocks:
-            chrt_id = self._chrt_map.get(barcode)
-            if chrt_id is None:
-                missing.append(barcode)
+        # Группируем по складу
+        from collections import defaultdict
+        by_wh: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        for wh_name, barcode, amount in stocks:
+            by_wh[wh_name].append((barcode, amount))
+
+        total_ok = 0
+        total_failed = 0
+        total_missing = 0
+        run_id = self.state.start_run(len(stocks), mode)
+
+        for wh_name, items in by_wh.items():
+            # определяем warehouse_id
+            if wh_name == "__default__":
+                wh_id = settings.wb_warehouse_id
             else:
-                converted.append((chrt_id, amount))
+                wh_id = settings.warehouse_map.get(wh_name)
+                if wh_id is None:
+                    logger.error(
+                        "Склад %r не найден в WAREHOUSE_MAP — пропускаем %d строк",
+                        wh_name, len(items),
+                    )
+                    total_failed += len(items)
+                    for bc, _ in items:
+                        self.state.add_error(run_id, bc, f"unknown warehouse {wh_name!r}", "")
+                    continue
 
-        if missing:
-            logger.warning(
-                "Нет chrtId для %d баркодов (пропущены). Примеры: %s",
-                len(missing), missing[:15],
-            )
+            converted: list[tuple[int, int]] = []
+            missing: list[str] = []
+            for barcode, amount in items:
+                chrt_id = self._chrt_map.get(barcode)
+                if chrt_id is None:
+                    missing.append(barcode)
+                else:
+                    converted.append((chrt_id, amount))
+            if missing:
+                logger.warning(
+                    "Склад %r: нет chrtId для %d баркодов: %s",
+                    wh_name, len(missing), missing[:10],
+                )
+            total_missing += len(missing)
 
-        if not converted:
-            logger.error("Нечего отправлять: ни один баркод не сматчился с chrtId")
-            run_id = self.state.start_run(len(stocks), "no_chrt_match")
-            self.state.finish_run(run_id, 0, len(stocks), "error")
-            return
+            if not converted:
+                continue
 
-        run_id = self.state.start_run(len(converted), mode)
-        try:
-            updated_ok, errors = await client.update_all(converted, self._stop)
-        except Exception:
-            logger.exception("Проход упал с исключением")
-            self.state.finish_run(run_id, 0, len(converted), "crash")
-            raise
+            logger.info("Склад %r -> warehouseId=%s, отправляем %d SKU", wh_name, wh_id, len(converted))
+            try:
+                ok, errs = await client.update_stocks_for_warehouse(wh_id, converted, self._stop)
+            except Exception:
+                logger.exception("Ошибка на складе %r", wh_name)
+                total_failed += len(converted)
+                continue
 
-        failed = 0
-        for ids, err, raw in errors:
-            failed += len(ids)
-            for ident in ids:
-                self.state.add_error(run_id, ident, err, raw)
+            total_ok += ok
+            for ids, err, raw in errs:
+                total_failed += len(ids)
+                for ident in ids:
+                    self.state.add_error(run_id, ident, err, raw)
 
-        final_status = "ok" if failed == 0 else "partial"
-        self.state.finish_run(run_id, updated_ok, failed, final_status)
+        final_status = "ok" if total_failed == 0 else "partial"
+        self.state.finish_run(run_id, total_ok, total_failed, final_status)
         logger.info(
             "Проход #%d завершён: mode=%s ok=%d failed=%d missing_chrt=%d",
-            run_id, mode, updated_ok, failed, len(missing),
+            run_id, mode, total_ok, total_failed, total_missing,
         )

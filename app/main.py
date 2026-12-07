@@ -11,6 +11,7 @@ from .config import settings
 from .logging_setup import setup_logging
 from .state import State
 from .sync import Syncer
+from .marking import process_marking
 
 setup_logging(settings.log_file_path)
 logger = logging.getLogger(__name__)
@@ -91,3 +92,9 @@ async def api_status():
             __import__("datetime").timezone.utc
         ).isoformat(timespec="seconds"),
     }
+    
+@app.post("/process-marking")
+async def run_marking():
+    """Ручной запуск обработки маркировки и сборки поставки."""
+    report = await process_marking()
+    return report
